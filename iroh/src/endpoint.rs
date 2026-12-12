@@ -1751,6 +1751,21 @@ impl Endpoint {
 
     // # Methods for less common state updates.
 
+    /// Request a transport rebind and path revalidation without closing connections.
+    /// Use when the socket configuration changed without a visible interface change.
+    /// This queues the request; it does not wait for validation or relays.
+    pub async fn rebind_transports(&self) {
+        if !self.is_closed() {
+            self.inner.force_network_change(true).await;
+        }
+    }
+
+    /// Ask existing relay-only peers to retry direct connectivity. This is a
+    /// best-effort hint. The client-side actor applies its usual rate limit.
+    pub fn retry_direct_paths(&self) {
+        self.inner.retry_direct_paths();
+    }
+
     /// Notifies the system of potential network changes.
     ///
     /// On many systems iroh is able to detect network changes by itself, however
@@ -3265,6 +3280,30 @@ mod tests {
 
         assert!(ep.addr().ip_addrs().count() > 0);
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn rebind_reapplies_udp_options() -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let changes = count.clone();
+        let opts = netwatch::BindOptions::new().configure_socket(move |_, family| {
+            if family == netwatch::IpFamily::V4 {
+                changes.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let ep = Endpoint::builder(presets::Minimal)
+            .udp_bind_options(opts)
+            .bind()
+            .await?;
+        let before = count.load(Ordering::SeqCst);
+        assert!(before > 0);
+        ep.rebind_transports().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(count.load(Ordering::SeqCst) > before);
+        ep.close().await;
         Ok(())
     }
 

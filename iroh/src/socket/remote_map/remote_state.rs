@@ -375,6 +375,20 @@ impl RemoteStateActor {
                 };
                 tx.send(info).ok();
             }
+            RemoteStateMessage::RetryDirect => {
+                if self
+                    .state
+                    .selected_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_relay())
+                    && !self
+                        .connections
+                        .values()
+                        .any(|c| c.paths.values().any(|p| p.is_ip()))
+                {
+                    self.trigger_holepunching();
+                }
+            }
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
@@ -1224,6 +1238,8 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
+    /// Try a direct upgrade without disrupting a working relay.
+    RetryDirect,
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }
