@@ -169,6 +169,9 @@ pub(crate) struct Options {
     /// Optional user-defined Address Lookup data.
     pub(crate) address_lookup_user_data: Option<UserData>,
 
+    #[cfg(not(wasm_browser))]
+    pub(crate) udp_bind_options: netwatch::BindOptions,
+
     /// A DNS resolver to use for resolving relay URLs.
     ///
     /// You can use [`crate::dns::DnsResolver::new`] for a resolver
@@ -879,6 +882,8 @@ impl EndpointInner {
         let Options {
             secret_key,
             transports: transport_configs,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options,
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
             dns_resolver,
@@ -941,6 +946,8 @@ impl EndpointInner {
 
         let transports = Transports::bind(
             &transport_configs,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options,
             relay_actor_config,
             &metrics,
             shutdown_token.child_token(),
@@ -2197,6 +2204,7 @@ mod tests {
                 TransportConfig::default_ipv6(),
             ],
             secret_key,
+            udp_bind_options: Default::default(),
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
@@ -2617,6 +2625,7 @@ mod tests {
             secret_key: secret_key.clone(),
             address_lookup_user_data: None,
             dns_resolver,
+            udp_bind_options: Default::default(),
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,

@@ -168,10 +168,14 @@ impl From<Config> for SocketAddr {
 }
 
 impl IpTransport {
-    pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
+    pub(crate) fn bind(
+        config: Config,
+        metrics: Arc<SocketMetrics>,
+        options: netwatch::BindOptions,
+    ) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
+        let socket = netwatch::UdpSocket::bind_with(addr, options).inspect_err(|err| {
             debug!(%addr, "failed to bind: {err:#}");
         })?;
         let local_addr = socket.local_addr()?;
@@ -424,6 +428,7 @@ impl IpTransports {
     pub(super) fn bind(
         configs: impl Iterator<Item = Config>,
         metrics: &EndpointMetrics,
+        options: netwatch::BindOptions,
     ) -> io::Result<Self> {
         let mut has_v4_default = false;
         let mut ip_v4 = Vec::new();
@@ -432,7 +437,7 @@ impl IpTransports {
         let mut ip_v6 = Vec::new();
 
         for config in configs {
-            match IpTransport::bind(config, metrics.socket.clone()) {
+            match IpTransport::bind(config, metrics.socket.clone(), options.clone()) {
                 Ok(transport) => {
                     if config.is_ipv4() {
                         if config.is_default() {
@@ -490,6 +495,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn udp_options_survive_rebind() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let options = netwatch::BindOptions::new().configure_socket(move |_, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let config = Config::V4 {
+            ip_net: Ipv4Net::new(std::net::Ipv4Addr::LOCALHOST, 8).unwrap(),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let transports =
+            IpTransports::bind([config].into_iter(), &EndpointMetrics::default(), options)?;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        transports.v4[0].create_network_change_sender().rebind()?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_bind_sorting() -> n0_error::Result {
         let has_ipv6 = tokio::net::UdpSocket::bind("[::1]:0").await.is_ok();
         eprintln!("testing with ipv6? {has_ipv6}");
@@ -537,7 +565,7 @@ mod tests {
             },
         ];
 
-        let transports = IpTransports::bind(config.into_iter(), &metrics)?;
+        let transports = IpTransports::bind(config.into_iter(), &metrics, Default::default())?;
         assert_eq!(transports.v4[0].config.prefix_len(), 24);
         assert_eq!(transports.v4[1].config.prefix_len(), 8);
         assert_eq!(transports.v4[2].config.prefix_len(), 0);

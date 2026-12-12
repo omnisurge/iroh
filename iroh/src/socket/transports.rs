@@ -187,6 +187,7 @@ impl Transports {
     /// Binds the  transports.
     pub(crate) fn bind(
         configs: &[TransportConfig],
+        #[cfg(not(wasm_browser))] udp_bind_options: netwatch::BindOptions,
         relay_actor_config: RelayActorConfig,
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
@@ -220,7 +221,7 @@ impl Transports {
             ip_configs
         };
         #[cfg(not(wasm_browser))]
-        let ip = IpTransports::bind(ip_configs.into_iter(), metrics)?;
+        let ip = IpTransports::bind(ip_configs.into_iter(), metrics, udp_bind_options)?;
 
         let relay = configs
             .iter()
@@ -1327,7 +1328,7 @@ mod tests {
             let (sender, receiver) = RelaySender::channel(capacity);
             let sender = TransportsSender {
                 #[cfg(not(wasm_browser))]
-                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
+                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default(), Default::default())
                     .expect("test transports must bind")
                     .create_sender(),
                 relay: vec![sender],
@@ -1393,7 +1394,12 @@ mod tests {
             is_default: true,
         };
         let transports = Transports {
-            ip: IpTransports::bind(std::iter::once(loopback), &EndpointMetrics::default()).unwrap(),
+            ip: IpTransports::bind(
+                std::iter::once(loopback),
+                &EndpointMetrics::default(),
+                Default::default(),
+            )
+            .unwrap(),
             relay: Vec::new(),
             custom: Vec::new(),
             poll_recv_counter: 0,
@@ -1487,7 +1493,7 @@ mod tests {
         let metrics = EndpointMetrics::default();
         Transports {
             #[cfg(not(wasm_browser))]
-            ip: ip::IpTransports::bind(std::iter::empty(), &metrics).unwrap(),
+            ip: ip::IpTransports::bind(std::iter::empty(), &metrics, Default::default()).unwrap(),
             relay: Vec::new(),
             custom,
             poll_recv_counter: 0,

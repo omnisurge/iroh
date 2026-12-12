@@ -138,6 +138,8 @@ pub struct Builder {
     /// Default address filter applied to all address lookup services added via
     /// [`Builder::address_lookup`].
     addr_filter: Option<AddrFilter>,
+    #[cfg(not(wasm_browser))]
+    udp_bind_options: netwatch::BindOptions,
     proxy_url: Option<Url>,
     ca_tls_config: Option<CaTlsConfig>,
     min_relay_protocol_version: crate::RelayProtocolVersion,
@@ -207,6 +209,8 @@ impl Builder {
             address_lookup: Default::default(),
             address_lookup_user_data: Default::default(),
             addr_filter: None,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: Default::default(),
             proxy_url: None,
             ca_tls_config: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
@@ -274,6 +278,8 @@ impl Builder {
             transports: self.transports,
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: self.udp_bind_options,
             proxy_url: self.proxy_url,
             min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
@@ -643,6 +649,13 @@ impl Builder {
     /// See the documentation of the [`crate::address_lookup::AddressLookup`] trait for details.
     pub fn address_lookup(mut self, address_lookup: impl AddressLookupBuilder) -> Self {
         self.address_lookup.push(Box::new(address_lookup));
+        self
+    }
+
+    /// Sets options for every native UDP bind, including network-change rebinds.
+    #[cfg(not(wasm_browser))]
+    pub fn udp_bind_options(mut self, options: netwatch::BindOptions) -> Self {
+        self.udp_bind_options = options;
         self
     }
 
