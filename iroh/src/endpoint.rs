@@ -138,6 +138,7 @@ pub struct Builder {
     /// Default address filter applied to all address lookup services added via
     /// [`Builder::address_lookup`].
     addr_filter: Option<AddrFilter>,
+    direct_ip_filter: socket::DirectIpFilter,
     #[cfg(not(wasm_browser))]
     udp_bind_options: netwatch::BindOptions,
     proxy_url: Option<Url>,
@@ -209,6 +210,7 @@ impl Builder {
             address_lookup: Default::default(),
             address_lookup_user_data: Default::default(),
             addr_filter: None,
+            direct_ip_filter: Default::default(),
             #[cfg(not(wasm_browser))]
             udp_bind_options: Default::default(),
             proxy_url: None,
@@ -276,6 +278,7 @@ impl Builder {
 
         let sock_opts = socket::Options {
             transports: self.transports,
+            direct_ip_filter: self.direct_ip_filter,
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
             #[cfg(not(wasm_browser))]
@@ -649,6 +652,17 @@ impl Builder {
     /// See the documentation of the [`crate::address_lookup::AddressLookup`] trait for details.
     pub fn address_lookup(mut self, address_lookup: impl AddressLookupBuilder) -> Self {
         self.address_lookup.push(Box::new(address_lookup));
+        self
+    }
+
+    /// Limits direct IP candidates and native UDP sends and receives. Relay and
+    /// custom transports are unaffected. Called on the packet path with canonical
+    /// IP addresses, so the predicate must be fast and non-blocking.
+    pub fn direct_ip_filter(
+        mut self,
+        allow: impl Fn(std::net::IpAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.direct_ip_filter = socket::DirectIpFilter(Some(Arc::new(allow)));
         self
     }
 
@@ -1102,6 +1116,11 @@ impl Endpoint {
             return;
         }
         self.inner.add_external_addr(addr).await;
+    }
+
+    /// Recompute advertised candidates after a change in the direct IP filter.
+    pub async fn refresh_direct_addrs(&self) {
+        self.inner.refresh_direct_addrs().await;
     }
 
     /// Removes a configured external address. Returns `true` if it was present.
@@ -3246,6 +3265,30 @@ mod tests {
 
         assert!(ep.addr().ip_addrs().count() > 0);
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn direct_ip_filter_refresh() -> Result {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let blocked = SocketAddr::from(([192, 0, 2, 1], 12345));
+        let allowed = SocketAddr::from(([192, 0, 2, 2], 12345));
+        let permit = Arc::new(AtomicBool::new(false));
+        let flag = permit.clone();
+        let ep = Endpoint::builder(presets::Minimal)
+            .external_addr(blocked)
+            .external_addr(allowed)
+            .direct_ip_filter(move |ip| ip != blocked.ip() || flag.load(Ordering::Relaxed))
+            .bind()
+            .await?;
+        for enabled in [false, true, false] {
+            permit.store(enabled, Ordering::Relaxed);
+            ep.refresh_direct_addrs().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ep.addr().ip_addrs().any(|a| *a == blocked), enabled);
+            assert!(ep.addr().ip_addrs().any(|a| *a == allowed));
+        }
+        ep.close().await;
         Ok(())
     }
 

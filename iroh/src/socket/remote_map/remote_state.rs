@@ -792,7 +792,7 @@ impl State {
     /// Handles [`RemoteStateMessage::SendDatagram`].
     fn handle_msg_send_datagram(
         &mut self,
-        sender: Box<TransportsSender>,
+        mut sender: Box<TransportsSender>,
         transmit: OwnedTransmit,
         send_tasks: &mut FuturesUnorderedBounded<Boxed<()>>,
     ) {
@@ -802,7 +802,13 @@ impl State {
         // though we might not have a relay transport or ip-capable transport set up.
         // So these errors must not be fatal for this actor (or even this operation).
 
-        let targets = if let Some(addr) = self.selected_path.as_ref() {
+        // A policy change may have invalidated the selected path. In that case
+        // include the known alternatives (especially the relay) for the Initial.
+        let targets = if let Some(addr) = self
+            .selected_path
+            .as_ref()
+            .filter(|p| sender.allows_initial(p))
+        {
             trace!(?addr, "sending datagram to selected path");
 
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently

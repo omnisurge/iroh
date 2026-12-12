@@ -299,6 +299,10 @@ pub(super) struct IpSender {
 }
 
 impl IpSender {
+    pub(super) fn bound_ip(&self) -> IpAddr {
+        SocketAddr::from(self.config).ip()
+    }
+
     pub(super) fn max_transmit_segments(&self) -> NonZeroUsize {
         self.sender.max_transmit_segments()
     }
@@ -377,26 +381,20 @@ impl IpTransportsSender {
             .min()
     }
 
-    pub(super) fn v4_iter_mut(&mut self) -> impl Iterator<Item = &mut IpSender> {
-        self.v4.iter_mut()
-    }
-
-    pub(super) fn v4_default_mut(&mut self) -> Option<&mut IpSender> {
-        if let Some(i) = self.default_v4_index {
-            return Some(&mut self.v4[i]);
-        }
-        None
-    }
-
-    pub(super) fn v6_iter_mut(&mut self) -> impl Iterator<Item = &mut IpSender> {
-        self.v6.iter_mut()
-    }
-
-    pub(super) fn v6_default_mut(&mut self) -> Option<&mut IpSender> {
-        if let Some(i) = self.default_v6_index {
-            return Some(&mut self.v6[i]);
-        }
-        None
+    pub(super) fn select(
+        &mut self,
+        src: Option<IpAddr>,
+        dst: &SocketAddr,
+    ) -> Option<&mut IpSender> {
+        let (senders, default) = match dst {
+            SocketAddr::V4(_) => (&mut self.v4, self.default_v4_index),
+            SocketAddr::V6(_) => (&mut self.v6, self.default_v6_index),
+        };
+        let index = senders
+            .iter()
+            .position(|s| s.is_valid_send_addr(src, dst))
+            .or_else(|| default.filter(|i| senders[*i].is_valid_default_addr(src, dst)))?;
+        Some(&mut senders[index])
     }
 }
 

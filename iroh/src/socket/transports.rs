@@ -451,7 +451,10 @@ impl Transports {
         false
     }
 
-    pub(crate) fn create_sender(&self) -> TransportsSender {
+    pub(crate) fn create_sender(
+        &self,
+        direct_ip_filter: super::DirectIpFilter,
+    ) -> TransportsSender {
         #[cfg(not(wasm_browser))]
         let ip = self.ip.create_sender();
 
@@ -460,6 +463,7 @@ impl Transports {
         let custom_max_transmit_segments = self.custom_max_transmit_segments();
 
         TransportsSender {
+            direct_ip_filter,
             #[cfg(not(wasm_browser))]
             ip,
             relay,
@@ -942,6 +946,7 @@ impl fmt::Display for FourTuple {
 /// A sender that sends to all our transports.
 #[derive(Debug, Clone)]
 pub(crate) struct TransportsSender {
+    direct_ip_filter: super::DirectIpFilter,
     #[cfg(not(wasm_browser))]
     ip: IpTransportsSender,
     relay: Vec<RelaySender>,
@@ -950,6 +955,30 @@ pub(crate) struct TransportsSender {
 }
 
 impl TransportsSender {
+    #[cfg(not(wasm_browser))]
+    fn direct_sender(
+        &mut self,
+        remote: &SocketAddr,
+        local: Option<IpAddr>,
+    ) -> Option<&mut ip::IpSender> {
+        let sender = self.ip.select(local, remote)?;
+        let src = local.or_else(|| Some(sender.bound_ip()).filter(|ip| !ip.is_unspecified()));
+        self.direct_ip_filter
+            .allows(remote.ip(), src)
+            .then_some(sender)
+    }
+
+    pub(crate) fn allows_initial(&mut self, path: &FourTuple) -> bool {
+        match path {
+            #[cfg(not(wasm_browser))]
+            FourTuple::Ip { remote, local } if self.direct_ip_filter.0.is_some() => {
+                self.direct_ip_filter.allows(remote.ip(), *local)
+                    && self.direct_sender(remote, None).is_some()
+            }
+            _ => true,
+        }
+    }
+
     /// The IP sockets' limit is read on each call: noq-udp lowers it after the kernel refuses a
     /// segmented send.
     fn max_transmit_segments(&self) -> NonZeroUsize {
@@ -976,39 +1005,11 @@ impl TransportsSender {
                 return Poll::Ready(Err(io::Error::other("IP is unsupported in browser")));
             }
             #[cfg(not(wasm_browser))]
-            FourTuple::Ip {
-                remote: dst_addr,
-                local: src,
-            } => match dst_addr {
-                SocketAddr::V4(_) => {
-                    if let Some(sender) = self
-                        .ip
-                        .v4_iter_mut()
-                        .find(|s| s.is_valid_send_addr(*src, dst_addr))
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
-                    if let Some(sender) = self.ip.v4_default_mut()
-                        && sender.is_valid_default_addr(*src, dst_addr)
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
+            FourTuple::Ip { remote, local } => {
+                if let Some(sender) = self.direct_sender(remote, *local) {
+                    return Pin::new(sender).poll_send(cx, *remote, *local, transmit);
                 }
-                SocketAddr::V6(_) => {
-                    if let Some(sender) = self
-                        .ip
-                        .v6_iter_mut()
-                        .find(|s| s.is_valid_send_addr(*src, dst_addr))
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
-                    if let Some(sender) = self.ip.v6_default_mut()
-                        && sender.is_valid_default_addr(*src, dst_addr)
-                    {
-                        return Pin::new(sender).poll_send(cx, *dst_addr, *src, transmit);
-                    }
-                }
-            },
+            }
             FourTuple::Relay { url, endpoint_id } => {
                 let mut has_valid_sender = false;
                 for sender in self
@@ -1066,7 +1067,9 @@ impl noq::AsyncUdpSocket for Transport {
     fn create_sender(&self) -> Pin<Box<dyn noq::UdpSender>> {
         Box::pin(Sender {
             sock: self.sock.clone(),
-            sender: self.transports.create_sender(),
+            sender: self
+                .transports
+                .create_sender(self.sock.direct_ip_filter.clone()),
         })
     }
 
@@ -1327,6 +1330,7 @@ mod tests {
         ) {
             let (sender, receiver) = RelaySender::channel(capacity);
             let sender = TransportsSender {
+                direct_ip_filter: Default::default(),
                 #[cfg(not(wasm_browser))]
                 ip: IpTransports::bind(ip_configs, &EndpointMetrics::default(), Default::default())
                     .expect("test transports must bind")
@@ -1346,6 +1350,51 @@ mod tests {
     }
 
     const FAIRNESS_SAMPLE_POLLS: usize = 10_000;
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn direct_ip_filter_drops_before_native_send() {
+        let config = IpConfig::V4 {
+            ip_net: "127.0.0.1/8".parse().unwrap(),
+            port: 0,
+            is_required: true,
+            is_default: true,
+        };
+        let (mut sender, _relay) = TransportsSender::with_bounded_relay(1, std::iter::once(config));
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let path = FourTuple::Ip {
+            remote: receiver.local_addr().unwrap(),
+            local: None,
+        };
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let other = FourTuple::Ip {
+            remote: "192.0.2.5:4000".parse().unwrap(),
+            local: None,
+        };
+        sender.direct_ip_filter.0 = Some(Arc::new(move |ip| ip != local));
+        assert!(!sender.allows_initial(&other));
+        assert!(!sender.allows_initial(&path));
+        for (allow, contents) in [(false, b"deny"), (true, b"pass")] {
+            sender.direct_ip_filter.0 = Some(Arc::new(move |_| allow));
+            let transmit = Transmit {
+                ecn: None,
+                contents,
+                segment_size: None,
+            };
+            std::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(cx, &path, &transmit))
+                .await
+                .unwrap();
+        }
+        let mut buf = [0; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receiver.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf, b"pass");
+    }
 
     #[test]
     fn ready_custom_transports_are_polled_fairly() {
@@ -1406,7 +1455,7 @@ mod tests {
             recv_infos: Default::default(),
             consecutive_total_recv_failures: 0,
         };
-        let mut sender = transports.create_sender();
+        let mut sender = transports.create_sender(Default::default());
         // Without GSO the limit is already 1, so there is nothing to go stale.
         if sender.max_transmit_segments() == NonZeroUsize::MIN {
             return;

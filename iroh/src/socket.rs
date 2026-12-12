@@ -157,11 +157,25 @@ impl From<mpsc::error::SendError<RemoteStateMessage>> for RemoteStateActorStoppe
     }
 }
 
+#[derive(Clone, Default, derive_more::Debug)]
+pub(crate) struct DirectIpFilter(
+    #[debug(skip)] pub(crate) Option<Arc<dyn Fn(IpAddr) -> bool + Send + Sync>>,
+);
+
+impl DirectIpFilter {
+    fn allows(&self, remote: IpAddr, local: Option<IpAddr>) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|f| f(remote.to_canonical()) && local.is_none_or(|ip| f(ip.to_canonical())))
+    }
+}
+
 /// Contains options for `Socket::listen`.
 #[derive(derive_more::Debug)]
 pub(crate) struct Options {
     /// The configuration for the different transports.
     pub(crate) transports: Vec<TransportConfig>,
+    pub(crate) direct_ip_filter: DirectIpFilter,
 
     /// Secret key for this endpoint.
     pub(crate) secret_key: SecretKey,
@@ -340,6 +354,7 @@ impl ShutdownState {
 /// possible.
 #[derive(Debug)]
 pub(crate) struct Socket {
+    direct_ip_filter: DirectIpFilter,
     /// Read-only view of the per-remote `RemoteStateActor` inboxes.
     ///
     /// Lets callers send to an existing `RemoteStateActor` without going through
@@ -600,6 +615,12 @@ impl Socket {
             let noq_meta = &mut metas[i];
             let recv_info = &recv_infos[i];
             let remote_addr = recv_info.remote();
+            if let transports::Addr::Ip(addr) = remote_addr
+                && !self.direct_ip_filter.allows(addr.ip(), noq_meta.dst_ip)
+            {
+                noq_meta.len = 0;
+                continue;
+            }
             let datagram_count = if noq_meta.stride == 0 {
                 if noq_meta.len > 0 {
                     warn!(
@@ -882,6 +903,7 @@ impl EndpointInner {
         let Options {
             secret_key,
             transports: transport_configs,
+            direct_ip_filter,
             #[cfg(not(wasm_browser))]
             udp_bind_options,
             address_lookup_user_data,
@@ -998,6 +1020,7 @@ impl EndpointInner {
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
+            direct_ip_filter,
             shutdown: shutdown_state,
             ipv6_reported,
             mapped_addrs: remote_map.mapped_addrs.clone(),
@@ -1273,6 +1296,10 @@ impl EndpointInner {
             .write()
             .expect("poisoned")
             .insert(addr);
+        self.refresh_direct_addrs().await;
+    }
+
+    pub(crate) async fn refresh_direct_addrs(&self) {
         self.actor_sender
             .send(ActorMessage::DirectAddrRefresh)
             .await
@@ -1288,10 +1315,7 @@ impl EndpointInner {
             .expect("poisoned")
             .remove(addr);
         if removed {
-            self.actor_sender
-                .send(ActorMessage::DirectAddrRefresh)
-                .await
-                .ok();
+            self.refresh_direct_addrs().await;
         }
         removed
     }
@@ -1912,7 +1936,7 @@ impl Actor {
             .filter_map(|(addr, (typ, flags))| {
                 // Filter out deprecated IPs
                 let is_deprecated = flags.map(|f| f.deprecated).unwrap_or(false);
-                if is_deprecated {
+                if is_deprecated || !self.sock.direct_ip_filter.allows(addr.ip(), None) {
                     return None;
                 }
                 Some(DirectAddr { addr, typ })
@@ -2205,6 +2229,7 @@ mod tests {
             ],
             secret_key,
             udp_bind_options: Default::default(),
+            direct_ip_filter: Default::default(),
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
@@ -2626,6 +2651,7 @@ mod tests {
             address_lookup_user_data: None,
             dns_resolver,
             udp_bind_options: Default::default(),
+            direct_ip_filter: Default::default(),
             proxy_url: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,
